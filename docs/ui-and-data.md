@@ -15,7 +15,7 @@
 | 項目 | 內容 |
 | --- | --- |
 | API | `https://aiusage.apps.qianyinexus.com/data`；健康檢查為 `/health` |
-| 來源 | `claude`、`codex:chihyi`、`codex:Alston`、`grok`、`ollama` |
+| 來源 | `claude`、`codex:Alston`、`grok`、`codex:chihyi`、`agy:gemini`、`agy`、`ollama` |
 | 週數值 | 週剩餘 % = `100 − used_weekly_pct` |
 | 5h 數值 | 有滾動窗資料才顯示；沒有時顯示 `--` |
 | 節奏標籤 | 五級英文（2026-09-01 起與 usage-web 對齊）：`VERY SLOW / SLOW / ON PACE / FAST / VERY FAST`；退化狀態 `RESET`、`--`／`N/A` 保留 |
@@ -29,15 +29,15 @@ Contabo 的 `/data` 公開可用；`/trigger` 需要 Basic Auth，韌體刻意�
 
 | 頁面 | 目的 | 主要輸入／輸出 | 注意事項 |
 | --- | --- | --- | --- |
-| P1 ALL DETAIL（原 P0 Combined） | 一眼比較六個來源的週、5h、每日建議額度與 reset | 六源週剩餘%、bar、5h、day%、reset、節奏、預測、連線與電池狀態 | bar 表示剩餘比例；日額 = 週剩餘% ÷ 剩餘天；D 六欄儀表（每欄 64px），每欄由上往下包含週剩餘、兩行節奏、兩行預測與 5H／D／W，省略 origin 名稱；節奏與網站同用 gap：實際剩餘 − 七天均速理想剩餘，±3pp 內 ON PACE、超過 ±3 至 ±10pp 為 SLOW／FAST，嚴格超過 ±10pp 為 VERY SLOW／VERY FAST |
-| P7 Trend（原 P1） | 看近期週剩餘趨勢 | 有限歷史點、六種 1bpp 線型（AGY 為細點線）、輔助線 | 多線重疊時優先可讀性，並以 P2–P7 單源頁補足 |
-| P0、P2–P6 Source Trend | 分別看 Claude（P0）／Alston（P2）／Chihyi（P3）／Grok（P4）／Ollama（P5）／AGY（P6）最近 10 天週剩餘 | 單一來源剩餘曲線、reset、due/reset 理想線、斜率摘要 | 實際資料限制最近 10 天；提前 reset 時理想線在事件點截斷，reset 後重新由 100% 開始；節奏以實測斜率對比理想斜率：內圈 ±10% 相對容差，超過 ±20% 為 VERY FAST／VERY SLOW；斜率窗不足 6 小時顯示 `RESET`／`--` |
+| P1 QUOTA OVERVIEW | 七列依序顯示 Claude、Alston、Grok、Chihyi、AGY GEM、AGY C/G、Ollama | 每列顯示週與 5H 的剩餘百分比、各自的重設倒數及週消耗節奏 PACE | 週與 5H 分別以 100 減已用百分比。缺少來源、失敗或缺少對應欄位時顯示 `--` |
+| P8 Trend | 看近期週剩餘趨勢 | 有限歷史點、七種 1bpp 線型（Gemini 為空心圓實線，AGY C/G 為細點線）、輔助線 | 多線重疊時優先可讀性，並以 P0、P2–P7 單源頁補足 |
+| P0、P2–P7 Source Trend | 分別看 Claude／Alston／Grok／Chihyi／AGY GEM／AGY C/G／Ollama 最近 10 天週剩餘 | 單一來源剩餘曲線、reset、due/reset 理想線、斜率摘要 | 實際資料限制最近 10 天；提前 reset 時理想線在事件點截斷，reset 後重新由 100% 開始；節奏以實測斜率對比理想斜率：內圈 ±10% 相對容差，超過 ±20% 為 VERY FAST／VERY SLOW；斜率窗不足 6 小時顯示 `RESET`／`--`。詳情頁列出每日建議額度與本週預測 |
 | Error／Partial | 讓失敗狀態仍可讀 | 無資料、部分來源、重試與連線狀態 | 不得以白屏掩蓋 HTTP、Wi-Fi 或資料問題 |
 
 ## Wireframe 與參考實作
 
-- 人類預覽入口：`../ui/README.md`；HTML wireframe：`../ui/aiusage-wireframe.html`。該 wireframe 已對齊 2026-11-27 頁序（P0 Claude、P1 All Detail、P2–P6 Alston／Chihyi／Grok／Ollama／AGY、P7 Trend），並保留 Error／Partial 狀態供失敗路徑驗收。
-- `../ui/` 的版面應與 `../firmware/aiusage_home/aiusage_home.ino` 的 `PAGE_VIEW`／`COMBINED_COL_ORDER` 與 P0–P7 對照，不要只改其中一邊。
+- 人類預覽入口：`../ui/README.md`；HTML wireframe：`../ui/aiusage-wireframe.html`。該 wireframe 已對齊九頁頁序，並保留 Error／Partial 狀態供失敗路徑驗收。
+- `../ui/` 的版面應與 `../firmware/aiusage_home/aiusage_home.ino` 的 `PAGE_VIEW`／`DISPLAY_ORDER` 與 P0–P8 對照，不要只改其中一邊。
 - ClaudeSlate 是同一塊硬體的參考專案，可借鏡 400×300 單色資訊設計、進度條、折線、BOOT 翻頁、captive portal、離線狀態與軟體反顯；需求不符時以本 repo 規則為準。
 
 ## 刷新與功耗邊界

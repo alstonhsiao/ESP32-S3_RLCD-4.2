@@ -87,7 +87,7 @@ static void checkCost() {
   expect(forecastCostUsd(50.0, -1.0) < 0.0, "negative monthly is null");
   expect(monthlyPlanUsd(0) == 20 && monthlyPlanUsd(1) == 21 && monthlyPlanUsd(2) == 21
              && monthlyPlanUsd(3) == 30 && monthlyPlanUsd(4) == 20
-             && monthlyPlanUsd(5) == 20 && monthlyPlanUsd(6) < 0,
+             && monthlyPlanUsd(5) == 20 && monthlyPlanUsd(6) == 20 && monthlyPlanUsd(7) < 0,
          "default plan prices");
 }
 

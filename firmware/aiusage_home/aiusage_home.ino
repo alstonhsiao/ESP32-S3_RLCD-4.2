@@ -16,11 +16,9 @@
  *
  * Pages (auto every 5m; short-press BOOT advances + resets timer):
  *   P0       — Claude 10d remain% chart (boot page; KEY jumps here)
- *   P1 ALL DETAIL — 6 columns (Claude, Alston, Chihyi, Grok, Ollama, AGY):
- *                   remain% + 5h + day% + reset + week forecast
- *   P2-P6    — 10d chart: Alston, Chihyi, Grok, Ollama, AGY (reset-aware ideal slope)
- *   P7 Trend — last 10d remain% polylines (6 series, distinct 1bpp styles)
- *   Order lives in PAGE_VIEW / COMBINED_COL_ORDER.
+ *   P1       — QUOTA OVERVIEW: seven rows, weekly and 5h balances/resets, weekly pace
+ *   P2-P7    — Alston, Grok, Chihyi, AGY Gem, AGY C/G, Ollama charts
+ *   P8 Trend — seven weekly series
  * Power: poll cloud every 15m then WiFi OFF; redraw only when minute changes.
  *   Polls run in a background FreeRTOS task: BOOT stays responsive mid-poll,
  *   screen shows SYNC while fetching and UPD for 1s after new data lands.
@@ -62,19 +60,19 @@
 
 #define W 400
 #define H 300
-#define N_SOURCES 6
-#define PAGE_COUNT 8
-// Page → view map (2026-11-27 user order). Values >= 0 are a source index into
+#define N_SOURCES 7
+#define PAGE_COUNT 9
+// Page → view map (display order). Values >= 0 are a source index into
 // SRC_KEYS (single-source 10d chart); negatives are the shared views.
 #define VIEW_TREND    (-1)
 #define VIEW_COMBINED (-2)
-// P0 Claude, P1 ALL DETAIL, P2 Alston, P3 Chihyi, P4 Grok, P5 Ollama, P6 AGY, P7 Trend
-static const int8_t PAGE_VIEW[PAGE_COUNT] = {0, VIEW_COMBINED, 2, 1, 3, 4, 5, VIEW_TREND};
-// ALL DETAIL column order (source indices, left → right): Claude, Alston, Chihyi, ...
-static const int8_t COMBINED_COL_ORDER[N_SOURCES] = {0, 2, 1, 3, 4, 5};
+static const int8_t PAGE_VIEW[PAGE_COUNT] = {
+  0, VIEW_COMBINED, 2, 3, 1, 6, 5, 4, VIEW_TREND
+};
+static const int8_t DISPLAY_ORDER[N_SOURCES] = {0, 2, 3, 1, 6, 5, 4};
 #define KEY_PAGE 0   // KEY short press jumps to the Claude chart
-// P0 pace is the usage-web remaining gap (usage_forecast.h): ±3 ON PACE,
-// ±3..±10 SLOW/FAST, strictly beyond ±10 VERY. P2–P6 keep the slope rings.
+// Overview pace is the usage-web remaining gap (usage_forecast.h): ±3 ON PACE,
+// ±3..±10 SLOW/FAST, strictly beyond ±10 VERY. The source charts keep the slope rings.
 // Trend buffer: 20-min grid over the 10d window (720 slots). The stream
 // scanner downsamples denser cloud points by keeping the last point of each
 // slot, so resets older than ~2 days stay visible as R anchors.
@@ -114,7 +112,8 @@ struct UsageSnapshot {
     {"ALSTON", "", false, false, -1, -1, 0, 0},
     {"GROK",   "", false, false, -1, -1, 0, 0},
     {"OLLAMA", "", false, false, -1, -1, 0, 0},
-    {"AGY",    "", false, false, -1, -1, 0, 0},
+    {"AGY C/G", "", false, false, -1, -1, 0, 0},
+    {"AGY GEM", "", false, false, -1, -1, 0, 0},
   };
   // trend: remain% 0..100, or -1 missing; chronological oldest→newest
   int8_t trend[N_SOURCES][TREND_N];
@@ -237,15 +236,6 @@ static void strCenter(int cx, int y, const char* s) {
   u8g2.drawStr(cx - u8g2.getStrWidth(s) / 2, y, s);
 }
 
-static void drawBar(int x, int y, int w, int h, float frac01) {
-  u8g2.drawFrame(x, y, w, h);
-  float f = frac01;
-  if (f < 0) f = 0;
-  if (f > 1) f = 1;
-  int fill = (int)((w - 4) * f + 0.5f);
-  if (fill > 0) u8g2.drawBox(x + 2, y + 2, fill, h - 4);
-}
-
 static int readBatteryPct() {
   long sum = 0;
   int n = 0;
@@ -264,7 +254,7 @@ static int readBatteryPct() {
 }
 
 static void drawBatteryRight(int rx, int yTop, int pct) {
-  if (pct < 0) return;
+  if (pct < 0 || pct > 100) return;
   char b[8];
   snprintf(b, sizeof(b), "%d%%", pct);
   u8g2.setFont(u8g2_font_6x13_tf);
@@ -321,7 +311,7 @@ static float dailyBudgetPct(const SourceUi& s) {
   return s.remainWeek / d;
 }
 
-// P0 pace vs the 7-day ideal remainder. SLOW = more left than the ideal line.
+// Overview pace vs the 7-day ideal remainder. SLOW = more left than the ideal line.
 // D stays week-remain / days-left (dailyBudgetPct). Reset already due → RESET.
 static const char* combinedPace(const SourceUi& s) {
   if (!s.present || !s.ok || s.remainWeek < 0.0f || s.resetWeek <= 0) return "--";
@@ -360,8 +350,7 @@ static void shortOrigin(const char* origin, char* out, size_t n) {
   else if (strstr(origin, "cookie")) snprintf(out, n, "cookie");
   else if (strstr(origin, "cli")) snprintf(out, n, "cli");
   else {
-    snprintf(out, n, "%s", origin);
-    if (strlen(out) > 12) out[12] = 0;
+    snprintf(out, n, "%.12s", origin);
   }
 }
 
@@ -384,7 +373,7 @@ static void labelFromIsoOrEpoch(const char* iso, long epoch, char* out, size_t n
     time_t t = (time_t)epoch;
     struct tm tm;
     localtime_r(&t, &tm);
-    snprintf(out, n, "%02d/%02d", tm.tm_mon + 1, tm.tm_mday);
+    strftime(out, n, "%m/%d", &tm);
     return;
   }
   snprintf(out, n, "--");
@@ -422,7 +411,7 @@ static const char* linkLabel(LinkState s) {
 // UI needs: the last point's per-source values and the 10d trend buffer.
 // Host-verified against the live payload: all 1039 points, every field
 // identical to the previous full-JSON parse.
-static const char* SRC_KEYS[N_SOURCES] = {"claude", "codex:chihyi", "codex:Alston", "grok", "ollama", "agy"};
+static const char* SRC_KEYS[N_SOURCES] = {"claude", "codex:chihyi", "codex:Alston", "grok", "ollama", "agy", "agy:gemini"};
 
 static void scanRingPush(ScanCtx& ctx, const TrendSlot& s) {
   if (ctx.ringN < TREND_N) {
@@ -741,6 +730,7 @@ static void scanFinish(ScanCtx& ctx) {
     dst.ok = sourceScanOk(st.last, i);
     strncpy(dst.origin, st.last.origin[i], sizeof(dst.origin) - 1);
     dst.origin[sizeof(dst.origin) - 1] = 0;
+    if (!dst.ok) continue;
     dst.remainWeek = st.last.hasWeekly[i] ? remainFromUsed(st.last.weekly[i]) : -1.0f;
     dst.remain5h = st.last.has5h[i] ? remainFromUsed(st.last.used5h[i]) : -1.0f;
     dst.resetWeek = st.last.resetWeek[i];
@@ -963,7 +953,7 @@ struct GzipInput {
   // stream). ROM tinfl (old miniz) may pull trailer bytes into its bit buffer
   // before returning DONE and does not give them back, so the trailer cannot
   // be re-read from buf; keep a rolling copy instead.
-  uint8_t tail[8];
+  uint8_t tail[8] = {};
   size_t tailN = 0;
 
   void noteTail(const uint8_t* p, size_t n) {
@@ -1311,11 +1301,11 @@ static bool pollData(ScanCtx& ctx) {
     if (httpFetchParse(ctx, "poll retry") && ctx.snap.valid && ctx.snap.pointCount > 0) {
       gLink = LinkState::Online;
       gLastErr[0] = 0;
-      Serial.printf("poll ok (after trigger): pts=%d trend=%d C=%.0f H=%.0f A=%.0f G=%.0f O=%.0f Y=%.0f\n",
+      Serial.printf("poll ok (after trigger): pts=%d trend=%d C=%.0f H=%.0f A=%.0f G=%.0f O=%.0f Y=%.0f Gem=%.0f\n",
                     ctx.snap.pointCount, ctx.snap.trendN,
                     ctx.snap.src[0].remainWeek, ctx.snap.src[1].remainWeek,
                     ctx.snap.src[2].remainWeek, ctx.snap.src[3].remainWeek,
-                    ctx.snap.src[4].remainWeek, ctx.snap.src[5].remainWeek);
+                    ctx.snap.src[4].remainWeek, ctx.snap.src[5].remainWeek, ctx.snap.src[6].remainWeek);
       return true;
     }
     gLink = LinkState::Empty;
@@ -1325,11 +1315,11 @@ static bool pollData(ScanCtx& ctx) {
 
   gLink = LinkState::Online;
   gLastErr[0] = 0;
-  Serial.printf("poll ok: pts=%d trend=%d C=%.0f H=%.0f A=%.0f G=%.0f O=%.0f Y=%.0f\n",
+  Serial.printf("poll ok: pts=%d trend=%d C=%.0f H=%.0f A=%.0f G=%.0f O=%.0f Y=%.0f Gem=%.0f\n",
                 ctx.snap.pointCount, ctx.snap.trendN,
                 ctx.snap.src[0].remainWeek, ctx.snap.src[1].remainWeek,
                 ctx.snap.src[2].remainWeek, ctx.snap.src[3].remainWeek,
-                ctx.snap.src[4].remainWeek, ctx.snap.src[5].remainWeek);
+                ctx.snap.src[4].remainWeek, ctx.snap.src[5].remainWeek, ctx.snap.src[6].remainWeek);
   return true;
 }
 
@@ -1362,7 +1352,7 @@ static void drawBottomBar(const char* extraHint) {
   if (extraHint && extraHint[0]) snprintf(mid, sizeof(mid), "%s", extraHint);
   else if (gLink == LinkState::Online && gSnap.ingestShort[0])
     snprintf(mid, sizeof(mid), "ingest %s", gSnap.ingestShort);
-  else if (gLastErr[0]) snprintf(mid, sizeof(mid), "%s", gLastErr);
+  else if (gLastErr[0]) snprintf(mid, sizeof(mid), "%.*s", (int)sizeof(mid) - 1, gLastErr);
   else snprintf(mid, sizeof(mid), "auto 1m");
 
   // Same size as "live" for readability (was 5x8 — too small on RLCD)
@@ -1381,7 +1371,7 @@ static void drawBottomBar(const char* extraHint) {
 // line styles: 0 solid, 1 thick dotted, 2 thick dash-dot, 3 double solid,
 // 4 thin dashed (single-pixel dashes)
 static void plotSegment(int x0, int y0, int x1, int y1, int style) {
-  if (style == 0) {
+  if (style == 0 || style == 6) {
     u8g2.drawLine(x0, y0, x1, y1);
   } else if (style == 1) {
     // thick dotted: 2x2 blobs every few steps
@@ -1463,6 +1453,7 @@ static void drawTrendSeries(int left, int top, int cw, int ch, int srcIdx, int s
     int x = left + (int)((long)i * (cw - 1) / (n - 1));
     int y = top + ch - 1 - (int)((long)v * (ch - 1) / 100);
     if (pen) plotSegment(px, py, x, y, style);
+    if (style == 6 && (!pen || i % 24 == 0)) u8g2.drawCircle(x, y, 2);
     px = x;
     py = y;
     pen = true;
@@ -1483,17 +1474,19 @@ static void renderTrend() {
   u8g2.drawHLine(8, 24, W - 16);
   u8g2.drawHLine(8, 25, W - 16);
 
-  // legend (6 sources: CLAUDE, CHIHYI, ALSTON, GROK, OLLAMA, AGY); 6x10 fits one row
+  // Draw the same styles beside their names, in the dashboard order.
+  const int styles[N_SOURCES] = {0, 1, 4, 2, 3, 5, 6};
   u8g2.setFont(u8g2_font_6x10_tf);
-  u8g2.drawStr(10, 40, "- CLAUDE");
-  u8g2.drawStr(70, 40, ":: CHIHYI");
-  u8g2.drawStr(136, 40, "-. ALSTON");
-  u8g2.drawStr(202, 40, "= GROK");
-  u8g2.drawStr(250, 40, "== OLLAMA");
-  u8g2.drawStr(316, 40, ".. AGY");
+  for (int col = 0; col < N_SOURCES; col++) {
+    const int idx = DISPLAY_ORDER[col];
+    const int x = 10 + (col % 4) * 96;
+    const int y = 39 + (col / 4) * 14;
+    plotSegment(x, y - 3, x + 18, y - 3, styles[idx]);
+    if (styles[idx] == 6) u8g2.drawCircle(x + 9, y - 3, 2);
+    u8g2.drawStr(x + 24, y, gSnap.src[idx].name);
+  }
 
-  // chart taller after removing NOW strip
-  const int left = 40, top = 50, cw = 346, ch = 188;
+  const int left = 40, top = 60, cw = 346, ch = 178;
   u8g2.drawFrame(left, top, cw, ch);
 
   // y labels + daily guides (100/7)
@@ -1508,12 +1501,8 @@ static void renderTrend() {
   }
 
   if (gSnap.trendN >= 2) {
-    drawTrendSeries(left, top, cw, ch, 0, 0);  // CLAUDE solid
-    drawTrendSeries(left, top, cw, ch, 1, 1);  // CHIHYI thick dotted
-    drawTrendSeries(left, top, cw, ch, 2, 4);  // ALSTON thin dashed
-    drawTrendSeries(left, top, cw, ch, 3, 2);  // GROK thick dash
-    drawTrendSeries(left, top, cw, ch, 4, 3);  // OLLAMA double solid
-    drawTrendSeries(left, top, cw, ch, 5, 5);  // AGY thin dotted
+    for (int idx = 0; idx < N_SOURCES; idx++)
+      drawTrendSeries(left, top, cw, ch, idx, styles[idx]);
   } else {
     u8g2.setFont(u8g2_font_6x13_tf);
     strCenter(left + cw / 2, top + ch / 2, "not enough points");
@@ -1568,7 +1557,7 @@ static void fmtChartMd(long epoch, char* out, size_t n) {
   time_t t = (time_t)epoch;
   struct tm tm;
   localtime_r(&t, &tm);
-  snprintf(out, n, "%02d/%02d", tm.tm_mon + 1, tm.tm_mday);
+  strftime(out, n, "%m/%d", &tm);
 }
 
 static int collectTrendResetEvents(int srcIdx) {
@@ -1702,7 +1691,7 @@ static void renderSourceTrend(int srcIdx) {
 
   int first = firstTrendValid(srcIdx);
   int last = lastTrendValid(srcIdx);
-  if (first < 0 || last < 0) {
+  if (!gSnap.src[srcIdx].ok || first < 0 || last < 0) {
     drawStatusContent(gSnap.src[srcIdx].name, "NO WEEK DATA", "poll again");
     return;
   }
@@ -1763,9 +1752,17 @@ static void renderSourceTrend(int srcIdx) {
   strRight(W - 12, 16, meta);
   u8g2.drawStr(10, 38, slopeLine);
   strRight(W - 12, 38, pace);
-  u8g2.drawHLine(8, 44, W - 16);
+  char daily[20] = "DAY --";
+  float budget = dailyBudgetPct(gSnap.src[srcIdx]);
+  if (budget >= 0) snprintf(daily, sizeof(daily), "DAY %.0f%%", budget);
+  char forecast[32];
+  usage_forecast::formatForecast(forecast, sizeof(forecast),
+                                 combinedForecast(srcIdx, (long)time(nullptr)));
+  u8g2.drawStr(10, 54, daily);
+  strRight(W - 12, 54, forecast);
+  u8g2.drawHLine(8, 59, W - 16);
 
-  const int left = 40, top = 50, cw = 346, ch = 188;
+  const int left = 40, top = 65, cw = 346, ch = 173;
   u8g2.drawFrame(left, top, cw, ch);
   u8g2.setFont(u8g2_font_6x13_tf);
   u8g2.drawStr(4, top + 10, "100");
@@ -1815,96 +1812,61 @@ static void renderSourceTrend(int srcIdx) {
   drawBottomBar("R=reset D=due");
 }
 
-// P0 — layout D widened to six 64px columns on U8G2_R1 (400x300 / 1bpp).
-// Balance font drops helvB18 → helvB14 so "100%" fits the ~58px interior.
-// Names at y=43, balance/bar y=78/88, pace y=109/123, forecast y=166/182,
-// 5H/D/W y=208/228/248. Content ends above the unchanged footer at y=258.
-// Layout only: minute redraw, polling, radio-off and prediction math unchanged.
+// Missing values in the published snapshot use -1 for balance and 0 for reset.
+static void drawQuotaWindow(int y, int balanceRight, int resetRight, float remaining, long reset) {
+  char text[16] = "--";
+  if (remaining >= 0) snprintf(text, sizeof(text), "%.0f%%", remaining);
+  u8g2.setFont(u8g2_font_helvB12_tf);
+  strRight(balanceRight, y, text);
+  fmtReset(reset, text, sizeof(text));
+  u8g2.setFont(u8g2_font_helvR10_tf);
+  strRight(resetRight, y, text);
+}
+
+// R1, 400x300, 1bpp. Seven rows end above the shared footer at y=258.
 static void renderCombined() {
   u8g2.clearBuffer();
-  u8g2.setDrawColor(1);
   gBat = readBatteryPct();
 
+  u8g2.setDrawColor(1);
   u8g2.setFont(u8g2_font_helvB12_tf);
-  u8g2.drawStr(10, 18, "ALL DETAIL");
+  u8g2.drawStr(8, 20, "QUOTA OVERVIEW");
+  char stamp[16] = "--/-- --:--";
   struct tm clock;
-  char clockText[8] = "--:--";
-  if (haveLocalTime(&clock)) {
-    snprintf(clockText, sizeof(clockText), "%02d:%02d", clock.tm_hour, clock.tm_min);
-  }
-  // Leave room for the temporary SYNC/UPD badge at x=366..399, y=0..11.
-  strRight((gShowUpdateBadge || gPollBusy) ? W - 36 : W - 12, 18, clockText);
-  u8g2.drawHLine(8, 24, W - 16);
-  u8g2.drawHLine(8, 25, W - 16);
+  if (haveLocalTime(&clock)) strftime(stamp, sizeof(stamp), "%m/%d %H:%M", &clock);
+  u8g2.setFont(u8g2_font_helvB10_tf);
+  strRight((gShowUpdateBadge || gPollBusy) ? W - 38 : W - 8, 19, stamp);
 
-  float day[N_SOURCES];
-  float best = -1.0f;
-  int bestIdx = -1;
-  for (int i = 0; i < N_SOURCES; i++) {
-    day[i] = dailyBudgetPct(gSnap.src[i]);
-    if (day[i] > best) { best = day[i]; bestIdx = i; }
-  }
+  u8g2.drawBox(8, 30, 384, 20);
+  u8g2.setDrawColor(0);
+  u8g2.setFont(u8g2_font_helvB10_tf);
+  strCenter(135, 45, "WEEKLY");
+  strCenter(255, 45, "5 HOURS");
+  strCenter(355, 45, "PACE");
+  u8g2.setDrawColor(1);
+  u8g2.setFont(u8g2_font_6x13_tf);
+  u8g2.drawStr(10, 65, "SOURCE");
+  strRight(122, 65, "LEFT");
+  strRight(185, 65, "RESET IN");
+  strRight(242, 65, "LEFT");
+  strRight(306, 65, "RESET IN");
+  strCenter(355, 65, "WEEKLY");
+  u8g2.drawHLine(8, 69, 384);
 
-  time_t now = time(nullptr);
-  for (int col = 0; col < N_SOURCES; col++) {
-    const int i = COMBINED_COL_ORDER[col];
-    const SourceUi& s = gSnap.src[i];
-    const int x = 10 + col * 64;
-    const int center = x + 30;
-    const int right = x + 58;
-    const bool usable = s.present && s.ok && s.remainWeek >= 0.0f && s.remainWeek <= 100.0f;
-    if (col > 0) u8g2.drawVLine(x - 2, 33, 220);
-
-    u8g2.setFont(u8g2_font_helvB08_tf);  // helvB10 OLLAMA/ALSTON touch the 64px separators
-    strCenter(center, 43, s.name);
-    char balance[12];
-    if (usable) snprintf(balance, sizeof(balance), "%.0f%%", s.remainWeek);
-    else snprintf(balance, sizeof(balance), "--");
-    u8g2.setFont(u8g2_font_helvB14_tf);  // 100% must stay inside the ~58px interior
-    strCenter(center, 78, balance);
-    drawBar(x + 4, 88, 54, 7, usable ? s.remainWeek / 100.0f : 0.0f);
-
-    char pace[16];
-    snprintf(pace, sizeof(pace), "%s", combinedPace(s));
-    char* paceSecond = strchr(pace, ' ');
-    if (paceSecond) *paceSecond++ = '\0';
+  for (int row = 0; row < N_SOURCES; row++) {
+    const SourceUi& src = gSnap.src[DISPLAY_ORDER[row]];
+    int baseline = 90 + 27 * row;
+    u8g2.setFont(u8g2_font_helvB10_tf);
+    u8g2.drawStr(10, baseline, src.name);
+    drawQuotaWindow(baseline, 122, 185, src.remainWeek, src.resetWeek);
+    drawQuotaWindow(baseline, 242, 306, src.remain5h, src.reset5h);
     u8g2.setFont(u8g2_font_helvB08_tf);
-    strCenter(center, 109, pace);
-    if (paceSecond) strCenter(center, 123, paceSecond);
-    u8g2.drawHLine(x + 4, 135, 54);
-
-    u8g2.setFont(u8g2_font_5x8_tf);
-    strCenter(center, 148, "FORECAST");
-    usage_forecast::ForecastResult fc = combinedForecast(i, (long)now);
-    char forecast[32];
-    usage_forecast::formatForecast(forecast, sizeof(forecast), fc);
-    // Keep LEFT xx% together; put USD on line two. Other two-word results
-    // (EARLY x.xD, SRC FAIL, WAIT RST, etc.) split at their first space.
-    char* forecastSecond = strchr(forecast + (fc.status == usage_forecast::kFcLeft ? 5 : 0), ' ');
-    if (forecastSecond) *forecastSecond++ = '\0';
-    u8g2.setFont(u8g2_font_helvB08_tf);
-    strCenter(center, 166, forecast);
-    if (forecastSecond) strCenter(center, 182, forecastSecond);
-    else if (fc.status == usage_forecast::kFcWarmup) strCenter(center, 182, "<12H");
-    else if (fc.status == usage_forecast::kFcStale) strCenter(center, 182, "SYNC");
-
-    char five[12], dayText[12], resetText[16];
-    if (!usable || s.remain5h < 0) snprintf(five, sizeof(five), "--");
-    else snprintf(five, sizeof(five), "%.0f%%", s.remain5h);
-    if (!usable || day[i] < 0.0f) snprintf(dayText, sizeof(dayText), "--");
-    else snprintf(dayText, sizeof(dayText), "%.0f%%%s", day[i], i == bestIdx ? "*" : "");
-    if (usable) fmtReset(s.resetWeek, resetText, sizeof(resetText));
-    else snprintf(resetText, sizeof(resetText), "--");
-    u8g2.setFont(u8g2_font_6x10_tf);
-    u8g2.drawStr(x + 4, 208, "5H");
-    strRight(right, 208, five);
-    u8g2.drawStr(x + 4, 228, "D");
-    strRight(right, 228, dayText);
-    u8g2.drawStr(x + 4, 248, "W");
-    strRight(right, 248, resetText);
+    strCenter(355, baseline, combinedPace(src));
   }
-
-  drawBottomBar(nullptr);  // preserve link, page, ingest/error and battery status
+  u8g2.drawVLine(76, 52, 205);
+  u8g2.drawVLine(192, 52, 205);
+  u8g2.drawVLine(313, 52, 205);
+  drawBottomBar(nullptr);
 }
 
 static void render() {
@@ -2200,7 +2162,7 @@ void setup() {
   Serial.begin(115200);
   delay(200);
   Serial.println();
-  Serial.println("aiusage_home: boot (P0-P7 / 5m page / 15m poll / bg-poll / radio-off)");
+  Serial.println("aiusage_home: boot (P0-P8 / 5m page / 15m poll / bg-poll / radio-off)");
 
   gPollMutex = xSemaphoreCreateMutex();
 
