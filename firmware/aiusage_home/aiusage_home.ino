@@ -1792,7 +1792,10 @@ static void renderSourceTrend(int srcIdx) {
 
   int previous = -1;
   for (int i = first; i <= last; i++) {
-    if (gSnap.trend[srcIdx][i] < 0 || gSnap.trendTs[i] <= 100000) continue;
+    if (gSnap.trend[srcIdx][i] < 0 || gSnap.trendTs[i] <= 100000) {
+      previous = -1;
+      continue;
+    }
     int x = trendChartX(gSnap.trendTs[i], left, cw, dataStart, domainEnd);
     int y = trendChartY(gSnap.trend[srcIdx][i], top, ch);
     if (previous >= 0) {
