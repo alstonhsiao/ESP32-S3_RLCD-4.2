@@ -4,6 +4,8 @@
 
 Contabo 的 `/data` 公開可用；`/trigger` 需要 Basic Auth，韌體刻意不帶帳密，預期回 401 並只記錄 Serial，不影響正常輪詢。空資料時保留 trigger／重試路徑，但目前無法主動補資料，須等 Mac 排程同步。
 
+200 且解析成功（有 points）後，把 ETag 原樣留在 RAM（不寫 flash），下次輪詢送 `If-None-Match`；開機或快照無效時不送。資料未變而回 304 時視為成功：不解析、不覆寫畫面、不顯示 `UPD` 或錯誤，底欄維持 Online／idle。其他錯誤碼仍顯示 HTTP err 並保留 ETag；0 points 的 trigger／重試路徑不變。
+
 ## 換頁（BOOT 鍵）
 
 | 操作 | 功能 |

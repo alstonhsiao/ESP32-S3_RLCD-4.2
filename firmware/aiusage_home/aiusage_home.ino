@@ -171,8 +171,22 @@ static SemaphoreHandle_t gPollMutex = nullptr;  // guards gSnap publish
 static volatile bool gPollBusy = false;          // 1 while poll task runs
 static volatile bool gPollResultReady = false;   // poll task finished; result staged
 static volatile bool gPollResultOk = false;      // staged result is good
+static volatile bool gPollResultNotModified = false; // 304: success, do not publish
+static bool gPollConsumedNotModified = false;        // loop thread: this result was 304
 static volatile bool gPollResultShowUpd = false; // show 1s UPD badge after publish
 static volatile bool gPortalPending = false;    // long-press deferred until poll done
+// Loop copies gSnap.valid here before the poll task starts. The task does not
+// read gSnap for this: If-None-Match is sent only after a frame was published,
+// so a 304 cannot freeze the panel on an empty boot screen.
+static volatile bool gPollAllowConditional = false;
+// Last accepted /data validator, verbatim (weak ETag includes the W/ prefix).
+// Poll task only. RAM, not flash: reboot refetches instead of 304-ing into nothing.
+static char gDataETag[96] = "";
+
+// FetchResult is one GET. PollOutcome is the whole poll, including the
+// 0-point trigger retry. NotModified must not publish ctx.snap.
+enum class FetchResult : uint8_t { Fail, Ok, NotModified };
+enum class PollOutcome : uint8_t { Fail, Publish, NotModified };
 
 static void render();  // forward
 static void drawUpdateBadge();
@@ -181,7 +195,7 @@ static bool ensureWifi(uint32_t timeoutMs = WIFI_CONNECT_MS);
 static void radioOff();
 static void startWifiPortal();             // defined near the poll task
 static bool startPollAsync(bool showUpd);  // background poll kickoff
-static bool pollData(ScanCtx& ctx);        // runs on the poll task
+static PollOutcome pollData(ScanCtx& ctx); // runs on the poll task
 void scanCtxReset(ScanCtx& ctx);           // usage_scan.h contract
 
 struct TrendResetEvent {
@@ -1224,9 +1238,25 @@ static bool triggerUpstreamRefresh() {
   return code == 200;
 }
 
+// Keep the validator only when it fits. A truncated If-None-Match would never
+// match, and a too-long value must not leave the previous tag in place.
+static void rememberDataETag(const char* etag) {
+  if (!etag || !etag[0]) {
+    gDataETag[0] = 0;
+    return;
+  }
+  size_t n = strlen(etag);
+  if (n >= sizeof(gDataETag)) {
+    gDataETag[0] = 0;
+    return;
+  }
+  memcpy(gDataETag, etag, n + 1);
+}
+
 // Runs on the background poll task; gLink/gLastErr are the same shared
 // globals the loop thread reads for the bottom bar.
-static bool httpFetchParse(ScanCtx& ctx, const char* tag) {
+// sendConditional: the 0-point retry passes false so it always downloads a body.
+static FetchResult httpFetchParse(ScanCtx& ctx, const char* tag, bool sendConditional) {
   WiFiClientSecure client;
   client.setInsecure();
   client.setTimeout(12);
@@ -1243,19 +1273,31 @@ static bool httpFetchParse(ScanCtx& ctx, const char* tag) {
     gLink = LinkState::HttpError;
     snprintf(gLastErr, sizeof(gLastErr), "begin fail");
     Serial.printf("%s: begin fail\n", tag);
-    return false;
+    return FetchResult::Fail;
   }
-  const char* hdrKeys[] = {"Content-Encoding", "Transfer-Encoding"};
-  http.collectHeaders(hdrKeys, 2);
+  const char* hdrKeys[] = {"Content-Encoding", "Transfer-Encoding", "ETag"};
+  http.collectHeaders(hdrKeys, 3);
+  // gPollAllowConditional is gSnap.valid at poll start. No validator, or no
+  // published frame, means an unconditional GET (boot must not stick on 304).
+  if (sendConditional && gPollAllowConditional && gDataETag[0]) {
+    http.addHeader("If-None-Match", gDataETag);
+  }
   uint32_t g0 = millis();
   int code = http.GET();
   Serial.printf("measure: %s TLS+GET+headers=%ums\n", tag, (unsigned)(millis() - g0));
+  if (code == 304) {
+    // No body. Leave ctx.snap and the stored validator alone.
+    Serial.println("poll: HTTP 304 not modified");
+    http.end();
+    return FetchResult::NotModified;
+  }
   if (code != 200) {
+    // Keep gDataETag: a transport error does not mean the last body changed.
     snprintf(gLastErr, sizeof(gLastErr), "HTTP %d", code);
     gLink = LinkState::HttpError;
     Serial.printf("%s: HTTP %d\n", tag, code);
     http.end();
-    return false;
+    return FetchResult::Fail;
   }
   int sz = http.getSize();
   String enc = http.header("Content-Encoding");
@@ -1266,6 +1308,18 @@ static bool httpFetchParse(ScanCtx& ctx, const char* tag) {
   te.trim();
   te.toLowerCase();
   bool isChunked = (te.indexOf("chunked") >= 0);
+  // Copied off the header String before the stream parse. Over-long values are
+  // not stored in etagHdr; the success path clears the saved validator instead.
+  char etagHdr[sizeof(gDataETag)];
+  size_t etagLen = 0;
+  etagHdr[0] = 0;
+  {
+    String etag = http.header("ETag");
+    etagLen = etag.length();
+    if (etagLen > 0 && etagLen < sizeof(etagHdr)) {
+      memcpy(etagHdr, etag.c_str(), etagLen + 1);
+    }
+  }
   Serial.printf("%s: HTTP 200 content-length=%d encoding=%s%s\n",
                 tag, sz, isGzip ? "gzip" : (enc.length() ? enc.c_str() : "identity"),
                 isChunked ? " chunked" : "");
@@ -1274,31 +1328,58 @@ static bool httpFetchParse(ScanCtx& ctx, const char* tag) {
       : parseStream(ctx, http.getStream(), sz, isChunked);
   http.end();
   if (!ok) {
+    gDataETag[0] = 0;
     gLink = LinkState::ParseError;
     Serial.printf("%s: parse error (%s)\n", tag, gLastErr);
-    return false;
+    return FetchResult::Fail;
   }
-  return true;
+  if (ctx.snap.valid && ctx.snap.pointCount > 0) {
+    if (etagLen >= sizeof(gDataETag)) {
+      // Do not keep a prefix, and do not keep the previous validator either.
+      gDataETag[0] = 0;
+      Serial.printf("poll: ETag len %u dropped\n", (unsigned)etagLen);
+    } else {
+      rememberDataETag(etagHdr);
+    }
+  } else {
+    gDataETag[0] = 0;
+  }
+  return FetchResult::Ok;
 }
 
 // Runs on the background poll task. Fills ctx.snap and logs a summary;
-// the loop thread publishes ctx.snap into gSnap only on success, so a
-// failed/empty poll keeps the last good screen.
-static bool pollData(ScanCtx& ctx) {
+// the loop thread publishes ctx.snap into gSnap only on Publish, so a
+// failed, empty, or 304 poll keeps the last good screen.
+static PollOutcome pollData(ScanCtx& ctx) {
   if (WiFi.status() != WL_CONNECTED) {
     gLink = LinkState::Offline;
     snprintf(gLastErr, sizeof(gLastErr), "wifi down");
-    return false;
+    return PollOutcome::Fail;
   }
 
-  if (!httpFetchParse(ctx, "poll")) return false;
+  FetchResult fetched = httpFetchParse(ctx, "poll", true);
+  if (fetched == FetchResult::Fail) return PollOutcome::Fail;
+  if (fetched == FetchResult::NotModified) {
+    // 304 leaves ctx.snap at the pre-poll reset. Do not treat that as 0 points.
+    gLink = LinkState::Online;
+    gLastErr[0] = 0;
+    return PollOutcome::NotModified;
+  }
 
   if (!ctx.snap.valid || ctx.snap.pointCount <= 0) {
     Serial.println("poll: 0 points, triggering upstream refresh");
     triggerUpstreamRefresh();
     delay(TRIGGER_RETRY_MS);
     scanCtxReset(ctx);
-    if (httpFetchParse(ctx, "poll retry") && ctx.snap.valid && ctx.snap.pointCount > 0) {
+    // Unconditional: the empty 200 already dropped the validator, and a 304
+    // here would skip the body this retry exists to obtain.
+    FetchResult retry = httpFetchParse(ctx, "poll retry", false);
+    if (retry == FetchResult::NotModified) {
+      gLink = LinkState::Online;
+      gLastErr[0] = 0;
+      return PollOutcome::NotModified;
+    }
+    if (retry == FetchResult::Ok && ctx.snap.valid && ctx.snap.pointCount > 0) {
       gLink = LinkState::Online;
       gLastErr[0] = 0;
       Serial.printf("poll ok (after trigger): pts=%d trend=%d C=%.0f H=%.0f A=%.0f G=%.0f O=%.0f Y=%.0f Gem=%.0f\n",
@@ -1306,11 +1387,11 @@ static bool pollData(ScanCtx& ctx) {
                     ctx.snap.src[0].remainWeek, ctx.snap.src[1].remainWeek,
                     ctx.snap.src[2].remainWeek, ctx.snap.src[3].remainWeek,
                     ctx.snap.src[4].remainWeek, ctx.snap.src[5].remainWeek, ctx.snap.src[6].remainWeek);
-      return true;
+      return PollOutcome::Publish;
     }
     gLink = LinkState::Empty;
     snprintf(gLastErr, sizeof(gLastErr), "0 points");
-    return false;
+    return PollOutcome::Fail;
   }
 
   gLink = LinkState::Online;
@@ -1320,7 +1401,7 @@ static bool pollData(ScanCtx& ctx) {
                 ctx.snap.src[0].remainWeek, ctx.snap.src[1].remainWeek,
                 ctx.snap.src[2].remainWeek, ctx.snap.src[3].remainWeek,
                 ctx.snap.src[4].remainWeek, ctx.snap.src[5].remainWeek, ctx.snap.src[6].remainWeek);
-  return true;
+  return PollOutcome::Publish;
 }
 
 // ---- drawing primitives ----
@@ -1972,7 +2053,7 @@ static portMUX_TYPE gPollMux = portMUX_INITIALIZER_UNLOCKED;  // cross-core flag
 
 static void pollTaskFn(void* arg) {
   ScanCtx& ctx = *gPollCtx;
-  bool ok = false;
+  PollOutcome outcome = PollOutcome::Fail;
   uint32_t p0 = millis();  // [measure]
   if (ensureWifi(WIFI_CONNECT_MS)) {
     // NOTE: WiFi.setSleep(false) here was tried 2026-11-27 and did not help
@@ -1980,7 +2061,7 @@ static void pollTaskFn(void* arg) {
     // receive window (CONFIG_LWIP_TCP_WND_DEFAULT=5760 in the precompiled
     // arduino-esp32 3.3.7 libs): ~5.7 KB per RTT. Shrinking bytes (gzip) is
     // the lever, not radio power mode.
-    ok = pollData(ctx);
+    outcome = pollData(ctx);
   } else {
     if (!gSnap.valid) {
       gLink = LinkState::Offline;
@@ -1990,10 +2071,13 @@ static void pollTaskFn(void* arg) {
       snprintf(gLastErr, sizeof(gLastErr), "wifi fail");
     }
   }
+  // 304 counts as ok: the link succeeded and the screen stays as published.
+  bool ok = (outcome != PollOutcome::Fail);
   Serial.printf("measure: poll total=%ums ok=%d\n", (unsigned)(millis() - p0), ok);
   radioOff();  // radio only for poll; time keeps running locally
   portENTER_CRITICAL(&gPollMux);
-  gPollResultOk = ok;
+  gPollResultOk = (outcome == PollOutcome::Publish);
+  gPollResultNotModified = (outcome == PollOutcome::NotModified);
   gPollResultReady = true;
   portEXIT_CRITICAL(&gPollMux);
   vTaskDelete(nullptr);
@@ -2011,9 +2095,14 @@ static bool startPollAsync(bool showUpd) {
     }
   }
   scanCtxReset(*gPollCtx);
+  // Captured on the loop thread. gSnap is not read by the poll task for the
+  // conditional request (the wifi-fail path still peeks gSnap.valid).
+  bool allowConditional = gSnap.valid;
   portENTER_CRITICAL(&gPollMux);
   gPollResultReady = false;
   gPollResultOk = false;
+  gPollResultNotModified = false;
+  gPollAllowConditional = allowConditional;
   portEXIT_CRITICAL(&gPollMux);
   gPollResultShowUpd = showUpd;
   gPollBusy = true;
@@ -2036,11 +2125,17 @@ static bool servicePollResult(uint32_t now) {
   portEXIT_CRITICAL(&gPollMux);
   if (!ready) return false;
   gPollBusy = false;  // poll task has exited; workspace is single-owner again
+  // Copied onto the loop thread. gPollResultNotModified stays set until the
+  // next startPollAsync, so the portal check must use this one-shot copy.
+  gPollConsumedNotModified = gPollResultNotModified;
 
   bool published = false;
   bool showUpd = gPollResultShowUpd;
   gPollResultShowUpd = false;
-  if (gPollResultOk && gPollCtx) {
+  if (gPollResultNotModified) {
+    // 304: gSnap already matches the server. No swap, forecast log, or UPD.
+    published = false;
+  } else if (gPollResultOk && gPollCtx) {
     if (xSemaphoreTake(gPollMutex, portMAX_DELAY) == pdTRUE) {
       gSnap = gPollCtx->snap;
       xSemaphoreGive(gPollMutex);
@@ -2209,17 +2304,22 @@ void loop() {
   bool pollRunning = gPollBusy;
 
   // Publish finished background poll results (snapshot swap + optional UPD).
-  if (servicePollResult(now)) {
+  // 304 returns false (nothing to draw) but still frees the radio. A long-press
+  // queued mid-poll must open the portal on that finish too, or it waits until
+  // some later poll actually changes the payload.
+  bool published = servicePollResult(now);
+  bool notModified = gPollConsumedNotModified;
+  gPollConsumedNotModified = false;
+  if (published) {
     render();
     noteDrawnMinute();
     gLastRender = now;
-    // Long-press that arrived mid-poll: open the portal now that radio is free.
-    if (gPortalPending) {
-      gPortalPending = false;
-      Serial.println("BOOT long-press → WiFi portal (after poll)");
-      startWifiPortal();
-      gLastPageChange = millis();
-    }
+  }
+  if (gPortalPending && (published || notModified)) {
+    gPortalPending = false;
+    Serial.println("BOOT long-press → WiFi portal (after poll)");
+    startWifiPortal();
+    gLastPageChange = millis();
   }
 
   // Auto page flip every AUTO_PAGE_MS; BOOT short-press resets the timer via advancePage.
