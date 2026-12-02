@@ -34,8 +34,8 @@ BOOT 是板上靠近 USB 的 **BOOT** 側鍵（GPIO0），不是 PWR。
 | 刷新 | 資料 **15 分鐘**、自動翻頁 **5 分鐘**（P0–P8 一輪約 45 分鐘）、reset 倒數／電量在**分鐘變時重畫**；P0、P2–P7 只使用最新 10 天歷史點 |
 | Wi‑Fi | **間歇**：只在拉 `/data`（或配網）時連線，結束後 `WIFI_OFF`；底欄 `live`=連線中、`idle`=有資料但 radio 關 |
 | 手動更新 | 短按換頁後若 5 秒內沒有再按，背景拉取一次新資料並短暫顯示 `UPD`；連續翻頁只在最後一次按鍵後觸發一次。**所有輪詢（開機首拉、15 分鐘排程、手動延遲拉取）都在背景 FreeRTOS task 執行，BOOT 按鍵全程 50ms 輪詢不間斷** |
-| P1 語意 | % 皆為剩餘；無 5h 窗顯示 `--`；節奏以週剩餘與七天理想剩餘的 gap 判定：±3pp 內 ON PACE，超過 ±3 至 ±10pp 為 SLOW／FAST，嚴格超過 ±10pp 為 VERY SLOW／VERY FAST |
-| P0、P2–P7 語意 | Y 軸為剩餘 %；理想線由每個 reset 到該週期 due/reset 計算；提前 reset 不強制拉到 0%；reset 後資料不足 6 小時／3 點時實測斜率顯示 `--`。節奏以實測斜率對比理想斜率：內圈 ±10% 相對容差、超過 ±20% 為 VERY FAST／VERY SLOW。10 天視窗以 20 分鐘網格降取樣（最多 720 點），確保較早的 reset 也在窗內、理想線可從真實 reset 錨點滿高畫出 |
+| P1 語意 | % 皆為剩餘；無 5h 窗顯示 `--`；節奏以週剩餘與七天理想剩餘的 gap 判定，七級短碼 `GO FAST+++`／`GO FAST++`／`GO FAST+`／`ON PACE`／`GO SLOW-`／`GO SLOW--`／`GO SLOW---`，兩個極端級反白；對照表見 `docs/ui-and-data.md`「週節奏判定」 |
+| P0、P2–P7 語意 | Y 軸為剩餘 %；理想線由每個 reset 到該週期 due/reset 計算；提前 reset 不強制拉到 0%；reset 後資料不足 6 小時／3 點時實測斜率顯示 `--`。右上角節奏與 P1 同一 gap 判定，顯示七級全文（`GO WAY FASTER`…`GO WAY SLOWER`），兩個極端級反白；`S`／`T` 斜率只作參考。10 天視窗以 20 分鐘網格降取樣（最多 720 點），確保較早的 reset 也在窗內、理想線可從真實 reset 錨點滿高畫出 |
 | 時鐘 | NTP（UTC+8） |
 | 電量 | GPIO4 ADC（有 18650 才顯示） |
 | WiFi | `secrets.h` 優先；否則 **WiFiManager**（會記住上次配網） |
@@ -99,4 +99,4 @@ c++ -std=c++11 -Wall -Wextra -Werror firmware/aiusage_home/test/test_usage_forec
 /tmp/rlcd-test-forecast
 ```
 
-涵蓋 gap 嚴格邊界、剛好用完、提前用完、零消耗、快照時間固定、重置、偏舊與無效資料。成功拉取資料時 Serial 另輸出各來源的 `P0 ... pace=... forecast=... observed=...` 供實機核對。
+涵蓋七級 gap 嚴格邊界（含任務規格的 14 組驗收輸入，執行時會印出）、剛好用完、提前用完、零消耗、快照時間固定、重置、偏舊與無效資料。成功拉取資料時 Serial 另輸出各來源的 `P0 ... ideal=... gap=... pace=<status> (<label>) forecast=... observed=...` 供實機與網頁核對。

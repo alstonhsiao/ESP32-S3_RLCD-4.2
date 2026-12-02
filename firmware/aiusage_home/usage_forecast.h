@@ -1,5 +1,5 @@
 #pragma once
-// P0 pace + weekly remainder forecast shared by the firmware and host tests.
+// Weekly pace (7 levels) + weekly remainder forecast shared by the firmware and host tests.
 // USD is an estimate of unused plan value (monthly fee / 4), not a refund.
 // Pure C++11. No Arduino types.
 
@@ -11,7 +11,7 @@ namespace usage_forecast {
 
 static const double kWeekDays = 7.0;
 static const double kPaceInnerPct = 3.0;   // |gap| <= 3 → ON PACE
-static const double kPaceOuterPct = 10.0;  // |gap| > 10 → VERY; 3 < |gap| <= 10 → SLOW/FAST
+static const double kPaceOuterPct = 10.0;  // 3 < |gap| <= 10 → GO FASTER/SLOWER; 10..20 → MUCH
 static const double kSecPerDay = 86400.0;
 static const long kStaleSec = 6L * 3600L;
 static const double kWarmupDays = 0.5;     // elapsed < 12h
@@ -55,63 +55,135 @@ inline double forecastCostUsd(double projectedRemainPct, double monthlyUsd) {
   return (monthlyUsd / 4.0) * (double)jsRoundNonNeg(remaining) / 100.0;
 }
 
+// Seven-level weekly pace, identical to usage-web calculatePace
+// (keyboardMaestro autousage/usage-web/public/analysis.js, commit 4416260).
+// Labels tell the user what to do: SLOW (too much left) -> GO FASTER.
 enum PaceStatus {
-  kPaceUnavailable = 0,
-  kPaceReset,
-  kPaceVerySlow,
-  kPaceSlow,
-  kPaceOn,
-  kPaceFast,
-  kPaceVeryFast
+  kPaceUnavailable = 0,  // NO DATA: remain or reset missing/invalid, or no clock
+  kPaceNoWeek,           // weekly missing but 5h present (web: 週額度暫缺)
+  kPaceReset,            // resetAt <= now: cycle over, no daily budget
+  kPaceExtremeSlow,      // gap > +20            GO WAY FASTER
+  kPaceVerySlow,         // +10 < gap <= +20     GO MUCH FASTER
+  kPaceSlow,             // +3 < gap <= +10      GO FASTER
+  kPaceOn,               // -3 <= gap <= +3      ON PACE
+  kPaceFast,             // -10 <= gap < -3      GO SLOWER
+  kPaceVeryFast,         // -20 <= gap < -10     GO MUCH SLOWER
+  kPaceExtremeFast       // gap < -20            GO WAY SLOWER
 };
+
+static const double kPaceExtremePct = 20.0;
 
 struct PaceResult {
   PaceStatus status;
   bool hasGap;
-  double gapPct;
-  double idealPct;
+  double gapPct;          // remain - ideal; + = used too slowly
+  double idealPct;        // 100 * (1 - elapsedRatio)
+  bool hasDailyBudget;
+  double dailyBudgetPct;  // remain / days left; not set for RESET
 };
 
-// daysLeft == 0 (reset already due) is RESET, same as usage-web calculatePace.
-// Otherwise gap = remain% - clamp(daysLeft/7*100, 0, 100).
-// gap > 10 VERY SLOW, gap > 3 SLOW, gap < -10 VERY FAST, gap < -3 FAST, else ON PACE.
-inline PaceResult classifyPace(double remainPct, double daysLeft) {
+// remainPct < 0 (firmware "missing" sentinel) or NaN -> NO DATA; > 100 clamps
+// like the web clampPercent. Order: NO DATA, RESET, then the seven bands.
+// Boundaries fall toward ON PACE (strict > / <), same as the web.
+inline PaceResult calculatePace(double remainPct, long resetEpoch, long nowEpoch,
+                                double windowDays = kWeekDays) {
   PaceResult r;
   r.status = kPaceUnavailable;
   r.hasGap = false;
   r.gapPct = 0.0;
   r.idealPct = 0.0;
-  if (!isFiniteNum(remainPct) || remainPct < 0.0 || remainPct > 100.0) return r;
-  if (!isFiniteNum(daysLeft) || daysLeft < 0.0) return r;
-  if (daysLeft == 0.0) {
+  r.hasDailyBudget = false;
+  r.dailyBudgetPct = 0.0;
+  if (!isFiniteNum(remainPct) || remainPct < 0.0) return r;
+  if (resetEpoch <= kMinEpoch || nowEpoch <= kMinEpoch) return r;
+  if (!isFiniteNum(windowDays) || windowDays <= 0.0) return r;
+  double remain = clampPct(remainPct);
+  if (resetEpoch <= nowEpoch) {
     r.status = kPaceReset;
     return r;
   }
-  double ideal = daysLeft / kWeekDays * 100.0;
-  if (ideal < 0.0) ideal = 0.0;
-  if (ideal > 100.0) ideal = 100.0;
-  double gap = remainPct - ideal;
+  double windowSec = windowDays * kSecPerDay;
+  double elapsed = ((double)nowEpoch - ((double)resetEpoch - windowSec)) / windowSec;
+  if (elapsed < 0.0) elapsed = 0.0;
+  if (elapsed > 1.0) elapsed = 1.0;
+  double ideal = 100.0 * (1.0 - elapsed);
+  double gap = remain - ideal;
   r.hasGap = true;
   r.gapPct = gap;
   r.idealPct = ideal;
-  if (gap > kPaceOuterPct) r.status = kPaceVerySlow;
+  r.hasDailyBudget = true;
+  r.dailyBudgetPct = remain / ((double)((long long)resetEpoch - (long long)nowEpoch) / kSecPerDay);
+  if (gap > kPaceExtremePct) r.status = kPaceExtremeSlow;
+  else if (gap > kPaceOuterPct) r.status = kPaceVerySlow;
   else if (gap > kPaceInnerPct) r.status = kPaceSlow;
+  else if (gap < -kPaceExtremePct) r.status = kPaceExtremeFast;
   else if (gap < -kPaceOuterPct) r.status = kPaceVeryFast;
   else if (gap < -kPaceInnerPct) r.status = kPaceFast;
   else r.status = kPaceOn;
   return r;
 }
 
-inline const char* paceText(PaceStatus status) {
+// Per-source wrapper: weekly missing while 5h exists reads NO WEEK, like the
+// web card badge. Both missing stays NO DATA.
+inline PaceResult sourcePace(double remainWeek, double remain5h, long resetEpoch, long nowEpoch) {
+  PaceResult r = calculatePace(remainWeek, resetEpoch, nowEpoch);
+  bool weekMissing = !isFiniteNum(remainWeek) || remainWeek < 0.0;
+  if (weekMissing && isFiniteNum(remain5h) && remain5h >= 0.0) r.status = kPaceNoWeek;
+  return r;
+}
+
+// Full English label, identical to usage-web LABELS. Longest = 14 chars.
+inline const char* paceLabel(PaceStatus status) {
   switch (status) {
-    case kPaceVerySlow: return "VERY SLOW";
-    case kPaceSlow: return "SLOW";
+    case kPaceExtremeSlow: return "GO WAY FASTER";
+    case kPaceVerySlow: return "GO MUCH FASTER";
+    case kPaceSlow: return "GO FASTER";
     case kPaceOn: return "ON PACE";
-    case kPaceFast: return "FAST";
-    case kPaceVeryFast: return "VERY FAST";
+    case kPaceFast: return "GO SLOWER";
+    case kPaceVeryFast: return "GO MUCH SLOWER";
+    case kPaceExtremeFast: return "GO WAY SLOWER";
     case kPaceReset: return "RESET";
-    default: return "--";
+    case kPaceNoWeek: return "NO WEEK";
+    default: return "NO DATA";
   }
+}
+
+// Fixed short codes for the narrow P1 PACE column (documented in
+// docs/ui-and-data.md). + = use more, - = use less.
+inline const char* paceShort(PaceStatus status) {
+  switch (status) {
+    case kPaceExtremeSlow: return "GO FAST+++";
+    case kPaceVerySlow: return "GO FAST++";
+    case kPaceSlow: return "GO FAST+";
+    case kPaceOn: return "ON PACE";
+    case kPaceFast: return "GO SLOW-";
+    case kPaceVeryFast: return "GO SLOW--";
+    case kPaceExtremeFast: return "GO SLOW---";
+    case kPaceReset: return "RESET";
+    case kPaceNoWeek: return "NO WEEK";
+    default: return "NO DATA";
+  }
+}
+
+// usage-web status key, for Serial logs.
+inline const char* paceKey(PaceStatus status) {
+  switch (status) {
+    case kPaceExtremeSlow: return "extreme-slow";
+    case kPaceVerySlow: return "very-slow";
+    case kPaceSlow: return "slow";
+    case kPaceOn: return "ok";
+    case kPaceFast: return "fast";
+    case kPaceVeryFast: return "very-fast";
+    case kPaceExtremeFast: return "extreme-fast";
+    case kPaceReset: return "reset";
+    case kPaceNoWeek: return "no-week";
+    default: return "unavailable";
+  }
+}
+
+// The two extremes get a reverse-video badge (web: solid fill).
+inline bool paceIsExtreme(PaceStatus status) {
+  return status == kPaceExtremeSlow || status == kPaceExtremeFast;
 }
 
 // Positive days until reset, 0 if the reset is due, -1 if the clock or reset is unusable.

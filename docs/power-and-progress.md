@@ -179,3 +179,10 @@ ADC 中段曲線較平，日間使用可能更耗電，低電末段也可能掉�
 - **韌體（選項 B）**：200 且解析成功（有 points）後把 ETag 原樣存在 RAM，不寫 flash；下次輪詢送 `If-None-Match`。開機或 `gSnap` 無效時不送。304 視為成功：不解析、不覆寫畫面資料、不顯示 `UPD`、不顯示錯誤，底部狀態維持 Online／idle。0 points 的 trigger／retry 路徑不變；其他錯誤碼維持 HTTP err 且保留 ETag。
 - **效益**：輪詢 15 分鐘、雲端 ingest 10 分鐘，多數輪詢仍為 200；304 主要出現在 Mac 停止同步（夜間）時段。每次 304 省 body 下載＋掃描約 0.6 秒，Wi-Fi 連線與 TLS（約 1 秒以上）省不掉。gzip 等級 6 每次 200 估計省 60–120 ms 網路等待。
 - **狀態**：已實作。18:33 用專案燒錄腳本寫入（應用程式映像 1,242,096 bytes），四個區段雜湊均通過；腳本回傳 4，但 Serial 已輸出 P0 預測，表示開機輪詢已解析成功。背景監看記錄 18:47 與 19:02 兩次排程輪詢，均為 HTTP 200 gzip（16,595／16,630 bytes）並出現 `poll ok`，總耗時 2.8／2.7 秒，200 路徑正常。19:07 使用者短按 BOOT 兩次，觸發兩次延遲輪詢，均記錄 `poll: HTTP 304 not modified` 與 `ok=1`，總耗時 2.19／2.05 秒（200 時約 2.7 秒），之後沒有重試，也沒有錯誤輸出。304 路徑實機驗證通過；畫面是否維持原狀待使用者目視確認。資料拉取頻率、Wi-Fi 間歇連線與畫面刷新節奏未改。
+
+### 2026-12-02 週節奏改為七級（與 usage-web、Telegram 對齊）
+
+- **動機**：usage-web 與 Telegram 當天改為七級動作標籤（keyboardMaestro commit `4416260` 的 `calculatePace`），RLCD 是第三個顯示端，必須同一時間給出同一結論。
+- **改動**：`usage_forecast.h` 的 `classifyPace`（gap 五級）改為 `calculatePace`／`sourcePace`（gap 七級，±3／±10／±20，邊界值歸到靠近 ON PACE 的那一級，順序為 NO DATA → RESET → 七級；週資料缺、5H 有時顯示 `NO WEEK`）。P1 PACE 欄改顯示短碼 `GO FAST+++`…`GO SLOW---`（初版沒有 `GO`，同日依使用者要求加上，置中點由 x=355 移到 352；最寬 65 px，反白框 71 px）；P0、P2–P7 右上角原本用斜率相對 ±10%／±20% 判定，改用同一 gap 判定並顯示全文，`S`／`T` 斜率只留作參考。兩個極端級以反白框強調。今日可用量（DAY）改由 `calculatePace` 計算，拿掉 0.05 天下限。對照表見 `docs/ui-and-data.md`「週節奏判定」。資料拉取、Wi-Fi、刷新節奏與耗電都沒變。
+- **驗收**：host 測試 114 checks 全過，規格的 14 組輸入全部符合。第一次上傳失敗，原因是 `~/Backups/aiusage-chihyi-20261130-164548/observe.py` 佔用序列埠；經使用者同意停掉它後，12:00 用燒錄腳本寫入（1,242,752 bytes，exit 0）。開機輪詢後 7 個來源的 gap 與判定，跟同一份 `/data` 在同一時刻跑網頁 `calculatePace` 的結果完全一致（CLAUDE 的 gap 差 0.1，是取樣時間差）。使用者拍照確認 P1、P2（`GO WAY SLOWER` 反白）、P6（最長的 `GO MUCH SLOWER`）都完整顯示、沒有溢出。
+- **既有問題（未修）**：圖表頁輪詢期間出現的 `SYNC` 標記會蓋住右上角的 `P# LAST 10D`。

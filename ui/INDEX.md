@@ -19,7 +19,7 @@
 
 ## 頁面定位
 
-- P1 Quota Overview：搜尋 `P1 · Quota Overview`，確認週剩餘、5h、reset 與五級節奏（VERY SLOW／SLOW／ON PACE／FAST／VERY FAST）的七列總覽。
+- P1 Quota Overview：搜尋 `P1 · Quota Overview`，確認週剩餘、5h、reset 與節奏的七列總覽。韌體已於 2026-12-02 改為七級短碼（見 `../docs/ui-and-data.md`「週節奏判定」）；wireframe 仍是舊五級文字，`NEED_REVIEW` 待同步。
 - P8 Trend：搜尋 `P8 · Multi-source Trend`，確認最近 10 天、七種線型與 100/7 輔助線。
 - P0、P2–P7：搜尋各來源 `Source Trend`；reset/due 與提前 reset 截斷斜率可對照 `../web/aiusage-analysis.html`（該原型仍為四源）。
 - Error／Partial：搜尋 `Error / Partial states`，確認空資料重試失敗與部分來源失敗仍可讀。

@@ -71,8 +71,9 @@ static const int8_t PAGE_VIEW[PAGE_COUNT] = {
 };
 static const int8_t DISPLAY_ORDER[N_SOURCES] = {0, 2, 3, 1, 6, 5, 4};
 #define KEY_PAGE 0   // KEY short press jumps to the Claude chart
-// Overview pace is the usage-web remaining gap (usage_forecast.h): ±3 ON PACE,
-// ±3..±10 SLOW/FAST, strictly beyond ±10 VERY. The source charts keep the slope rings.
+// Pace on P1 and every source chart is the usage-web 7-level gap
+// (usage_forecast.h calculatePace): ±3 ON PACE, ±10 GO FASTER/SLOWER,
+// ±20 GO MUCH, beyond ±20 GO WAY (reverse-video badge).
 // Trend buffer: 20-min grid over the 10d window (720 slots). The stream
 // scanner downsamples denser cloud points by keeping the last point of each
 // slot, so resets older than ~2 days stay visible as R anchors.
@@ -80,9 +81,6 @@ static const int8_t DISPLAY_ORDER[N_SOURCES] = {0, 2, 3, 1, 6, 5, 4};
 #define TREND_GRID_SEC (20L * 60L)
 #define TREND_WINDOW_SEC (10L * 86400L)
 #define MIN_SLOPE_WINDOW_SEC (6L * 3600L)
-// Pace ring 1 (inner, historic ±10% relative) and ring 2 (severe, ±20%).
-#define SLOPE_TOLERANCE 0.10f
-#define SLOPE_TOLERANCE_SEVERE 0.20f
 // Reset markers are sparse (a handful per week); no need to scale with TREND_N.
 #define TREND_EVENT_MAX 32
 
@@ -306,34 +304,22 @@ static void fmtReset(long resetUnix, char* out, size_t n) {
   else snprintf(out, n, "%ldd %ldh", s / 86400, (s % 86400) / 3600);
 }
 
-// Days until reset (fractional). -1 if unknown.
-static float daysUntil(long resetUnix) {
-  if (resetUnix <= 0) return -1.0f;
-  time_t now = time(nullptr);
-  if (now < 100000) return -1.0f;
-  long s = resetUnix - (long)now;
-  if (s <= 0) return 0.0f;
-  return (float)s / 86400.0f;
+// Weekly pace for one source at the device clock; same inputs as the web card.
+static usage_forecast::PaceResult paceFor(const SourceUi& s) {
+  return usage_forecast::sourcePace(s.remainWeek, s.remain5h, s.resetWeek, (long)time(nullptr));
 }
 
-// Suggested 24h spend % = week remain% / days left. -1 if N/A.
-static float dailyBudgetPct(const SourceUi& s) {
-  if (!s.present || !s.ok || s.remainWeek < 0.0f || s.resetWeek <= 0) return -1.0f;
-  float d = daysUntil(s.resetWeek);
-  if (d < 0.0f) return -1.0f;
-  if (d < 0.05f) d = 0.05f;  // avoid explode near reset
-  return s.remainWeek / d;
-}
-
-// Overview pace vs the 7-day ideal remainder. SLOW = more left than the ideal line.
-// D stays week-remain / days-left (dailyBudgetPct). Reset already due → RESET.
-static const char* combinedPace(const SourceUi& s) {
-  if (!s.present || !s.ok || s.remainWeek < 0.0f || s.resetWeek <= 0) return "--";
-  time_t now = time(nullptr);
-  double days = usage_forecast::daysUntilReset(s.resetWeek, (long)now);
-  if (days < 0.0) return "--";
-  usage_forecast::PaceResult pace = usage_forecast::classifyPace(s.remainWeek, days);
-  return usage_forecast::paceText(pace.status);
+// Draws pace text right- or center-aligned at baseline y. The two extremes get
+// a reverse-video box (web uses a solid badge). ascent = font cap height.
+static void drawPaceText(int x, int y, bool center, const char* text, bool extreme, int ascent) {
+  int w = u8g2.getStrWidth(text);
+  int left = center ? x - w / 2 : x - w;
+  if (extreme) {
+    u8g2.drawBox(left - 3, y - ascent - 2, w + 6, ascent + 5);
+    u8g2.setDrawColor(0);
+  }
+  u8g2.drawStr(left, y, text);
+  u8g2.setDrawColor(1);
 }
 
 static usage_forecast::ForecastResult combinedForecast(int sourceIndex, long nowEpoch) {
@@ -350,9 +336,11 @@ static void logCombinedForecasts() {
   for (int i = 0; i < N_SOURCES; i++) {
     char prediction[32];
     usage_forecast::formatForecast(prediction, sizeof(prediction), combinedForecast(i, nowEpoch));
-    Serial.printf("P0 %s: remain=%.1f pace=%s forecast=%s observed=%ld\n",
-                  gSnap.src[i].name, gSnap.src[i].remainWeek,
-                  combinedPace(gSnap.src[i]), prediction, gSnap.observedEpoch);
+    usage_forecast::PaceResult pace = paceFor(gSnap.src[i]);
+    Serial.printf("P0 %s: remain=%.1f ideal=%.1f gap=%+.1f pace=%s (%s) forecast=%s observed=%ld\n",
+                  gSnap.src[i].name, gSnap.src[i].remainWeek, pace.idealPct, pace.gapPct,
+                  usage_forecast::paceKey(pace.status), usage_forecast::paceLabel(pace.status),
+                  prediction, gSnap.observedEpoch);
   }
 }
 
@@ -1806,16 +1794,8 @@ static void renderSourceTrend(int srcIdx) {
   if (cycleFirst <= last && dataEnd - cycleStart >= MIN_SLOPE_WINDOW_SEC)
     actual = trendUsedSlope(srcIdx, cycleFirst, last, cycleStart);
 
-  const char* pace = "--";
-  if (actual >= 0.0f && target > 0.0f) {
-    if (actual > target * (1.0f + SLOPE_TOLERANCE_SEVERE)) pace = "VERY FAST";
-    else if (actual > target * (1.0f + SLOPE_TOLERANCE)) pace = "FAST";
-    else if (actual < target * (1.0f - SLOPE_TOLERANCE_SEVERE)) pace = "VERY SLOW";
-    else if (actual < target * (1.0f - SLOPE_TOLERANCE)) pace = "SLOW";
-    else pace = "ON PACE";
-  } else if (latestEvent >= 0 && dataEnd - cycleStart < MIN_SLOPE_WINDOW_SEC) {
-    pace = "RESET";
-  }
+  // S/T slopes stay as reference numbers only; the verdict is the web gap.
+  usage_forecast::PaceResult pace = paceFor(gSnap.src[srcIdx]);
 
   char title[24], meta[32], slopeLine[40], actualStr[8], targetStr[8];
   snprintf(title, sizeof(title), "%s REMAIN", gSnap.src[srcIdx].name);
@@ -1832,10 +1812,10 @@ static void renderSourceTrend(int srcIdx) {
   u8g2.setFont(u8g2_font_6x13_tf);
   strRight(W - 12, 16, meta);
   u8g2.drawStr(10, 38, slopeLine);
-  strRight(W - 12, 38, pace);
+  drawPaceText(W - 12, 38, false, usage_forecast::paceLabel(pace.status),
+               usage_forecast::paceIsExtreme(pace.status), 9);
   char daily[20] = "DAY --";
-  float budget = dailyBudgetPct(gSnap.src[srcIdx]);
-  if (budget >= 0) snprintf(daily, sizeof(daily), "DAY %.0f%%", budget);
+  if (pace.hasDailyBudget) snprintf(daily, sizeof(daily), "DAY %.0f%%", pace.dailyBudgetPct);
   char forecast[32];
   usage_forecast::formatForecast(forecast, sizeof(forecast),
                                  combinedForecast(srcIdx, (long)time(nullptr)));
@@ -1945,7 +1925,9 @@ static void renderCombined() {
     drawQuotaWindow(baseline, 122, 185, src.remainWeek, src.resetWeek);
     drawQuotaWindow(baseline, 242, 306, src.remain5h, src.reset5h);
     u8g2.setFont(u8g2_font_helvB08_tf);
-    strCenter(355, baseline, combinedPace(src));
+    usage_forecast::PaceStatus pace = paceFor(src).status;
+    drawPaceText(352, baseline, true, usage_forecast::paceShort(pace),
+                 usage_forecast::paceIsExtreme(pace), 8);
   }
   u8g2.drawVLine(76, 52, 205);
   u8g2.drawVLine(192, 52, 205);

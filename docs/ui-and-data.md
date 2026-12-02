@@ -18,8 +18,36 @@
 | 來源 | `claude`、`codex:Alston`、`grok`、`codex:chihyi`、`agy:gemini`、`agy`、`ollama` |
 | 週數值 | 週剩餘 % = `100 − used_weekly_pct` |
 | 5h 數值 | 有滾動窗資料才顯示；沒有時顯示 `--` |
-| 節奏標籤 | 五級英文（2026-09-01 起與 usage-web 對齊）：`VERY SLOW / SLOW / ON PACE / FAST / VERY FAST`；退化狀態 `RESET`、`--`／`N/A` 保留 |
+| 節奏標籤 | 七級動作標籤（2026-12-02 起與 usage-web、Telegram 對齊），見下方「週節奏判定」 |
 | 上游 | 本機 ingest 處理敏感資料，裝置只接收衍生資料 |
+
+### 週節奏判定（P1 與 P0、P2–P7 共用）
+
+實作是 `firmware/aiusage_home/usage_forecast.h` 的 `calculatePace`／`sourcePace`，與 usage-web `analysis.js` 的 `calculatePace`（keyboardMaestro commit `4416260`）同一公式：
+
+```
+elapsedRatio = clamp((now − (resetAt − 7d)) / 7d, 0, 1)
+ideal        = 100 × (1 − elapsedRatio)
+gap          = clamp(remain, 0, 100) − ideal      // 正 = 用太慢
+dailyBudget  = remain / ((resetAt − now) / 1d)    // 圖表頁 DAY
+```
+
+判斷順序：`NO DATA` → `RESET` → 七級。邊界值歸到靠近 ON PACE 的那一級（嚴格 `>`／`<`）。
+
+| 條件 | status | 圖表頁全文 | P1 短碼 | 中文（Telegram） | 1bpp 強調 |
+| --- | --- | --- | --- | --- | --- |
+| gap > +20 | extreme-slow | `GO WAY FASTER` | `GO FAST+++` | 大幅多用 | 反白框 |
+| +10 < gap ≤ +20 | very-slow | `GO MUCH FASTER` | `GO FAST++` | 明顯多用 | — |
+| +3 < gap ≤ +10 | slow | `GO FASTER` | `GO FAST+` | 可以多用 | — |
+| −3 ≤ gap ≤ +3 | ok | `ON PACE` | `ON PACE` | 進度合理 | — |
+| −10 ≤ gap < −3 | fast | `GO SLOWER` | `GO SLOW-` | 稍微放慢 | — |
+| −20 ≤ gap < −10 | very-fast | `GO MUCH SLOWER` | `GO SLOW--` | 明顯放慢 | — |
+| gap < −20 | extreme-fast | `GO WAY SLOWER` | `GO SLOW---` | 大幅放慢 | 反白框 |
+| resetAt ≤ now | reset | `RESET` | `RESET` | — | 不顯示 DAY |
+| 週缺、5H 有 | no-week | `NO WEEK` | `NO WEEK` | 週額度暫缺 | — |
+| 週或 resetAt 缺值、無時鐘 | unavailable | `NO DATA` | `NO DATA` | — | — |
+
+短碼的 `+` 表示「該多用」、`-` 表示「該少用」，個數代表級數。P1 PACE 欄只有約 78 px，所以用短碼（helvB08，最寬 `GO FAST+++`／`GO SLOW---` 65 px，反白框 71 px，置中於 x=352）；圖表頁右上角寬度足夠，顯示全文（最長 14 字元，6x13 字型約 84 px）。RLCD 沒有中文字型，中文只出現在文件與 Telegram。
 
 Contabo 的 `/data` 公開可用；`/trigger` 需要 Basic Auth，韌體刻意不帶帳密，預期回 401 並只記錄 Serial，不影響正常輪詢。空資料時保留 trigger／重試路徑，但目前無法主動補資料，須等 Mac 排程同步。
 
@@ -29,9 +57,9 @@ Contabo 的 `/data` 公開可用；`/trigger` 需要 Basic Auth，韌體刻意�
 
 | 頁面 | 目的 | 主要輸入／輸出 | 注意事項 |
 | --- | --- | --- | --- |
-| P1 QUOTA OVERVIEW | 七列依序顯示 Claude、Alston、Grok、Chihyi、AGY GEM、AGY C/G、Ollama | 每列顯示週與 5H 的剩餘百分比、各自的重設倒數及週消耗節奏 PACE | 週與 5H 分別以 100 減已用百分比。缺少來源、失敗或缺少對應欄位時顯示 `--` |
+| P1 QUOTA OVERVIEW | 七列依序顯示 Claude、Alston、Grok、Chihyi、AGY GEM、AGY C/G、Ollama | 每列顯示週與 5H 的剩餘百分比、各自的重設倒數及週消耗節奏 PACE（七級短碼） | 週與 5H 分別以 100 減已用百分比。缺少來源、失敗或缺少對應欄位時數值顯示 `--`，PACE 顯示 `NO DATA`／`NO WEEK` |
 | P8 Trend | 看近期週剩餘趨勢 | 有限歷史點、七種 1bpp 線型（Gemini 為空心圓實線，AGY C/G 為細點線）、輔助線 | 多線重疊時優先可讀性，並以 P0、P2–P7 單源頁補足 |
-| P0、P2–P7 Source Trend | 分別看 Claude／Alston／Grok／Chihyi／AGY GEM／AGY C/G／Ollama 最近 10 天週剩餘 | 單一來源剩餘曲線、reset、due/reset 理想線、斜率摘要 | 實際資料限制最近 10 天；提前 reset 時理想線在事件點截斷，reset 後重新由 100% 開始；節奏以實測斜率對比理想斜率：內圈 ±10% 相對容差，超過 ±20% 為 VERY FAST／VERY SLOW；斜率窗不足 6 小時顯示 `RESET`／`--`。詳情頁列出每日建議額度與本週預測 |
+| P0、P2–P7 Source Trend | 分別看 Claude／Alston／Grok／Chihyi／AGY GEM／AGY C/G／Ollama 最近 10 天週剩餘 | 單一來源剩餘曲線、reset、due/reset 理想線、斜率摘要 | 實際資料限制最近 10 天；提前 reset 時理想線在事件點截斷，reset 後重新由 100% 開始；右上角節奏為七級全文（與 P1 同一 gap 判定）；`S`／`T` 實測與理想斜率只作參考數字，不再產生判定，reset 後不足 6 小時 `S` 顯示 `--`。詳情頁列出每日建議額度（DAY，RESET 時 `--`）與本週預測 |
 | Error／Partial | 讓失敗狀態仍可讀 | 無資料、部分來源、重試與連線狀態 | 不得以白屏掩蓋 HTTP、Wi-Fi 或資料問題 |
 
 ## Wireframe 與參考實作

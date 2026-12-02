@@ -38,42 +38,70 @@ static ForecastInput baseIn() {
 }
 
 static void checkPaceBoundaries() {
-  const double days = 3.5;  // ideal = 50 exactly
-  expect(classifyPace(53, days).status == kPaceOn, "gap +3 ON PACE");
-  expect(classifyPace(47, days).status == kPaceOn, "gap -3 ON PACE");
-  expect(classifyPace(50, days).status == kPaceOn, "gap 0 ON PACE");
-  expect(classifyPace(60, days).status == kPaceSlow, "gap +10 SLOW");
-  expect(classifyPace(40, days).status == kPaceFast, "gap -10 FAST");
-  expect(classifyPace(std::nextafter(53.0, 100.0), days).status == kPaceSlow, "just over +3 SLOW");
-  expect(classifyPace(std::nextafter(47.0, 0.0), days).status == kPaceFast, "just under -3 FAST");
-  expect(classifyPace(std::nextafter(60.0, 100.0), days).status == kPaceVerySlow, "just over +10 VERY SLOW");
-  expect(classifyPace(std::nextafter(40.0, 0.0), days).status == kPaceVeryFast, "just under -10 VERY FAST");
-  expect(classifyPace(std::nextafter(60.0, 0.0), days).status == kPaceSlow, "just under +10 still SLOW");
-  expect(classifyPace(std::nextafter(40.0, 100.0), days).status == kPaceFast, "just over -10 still FAST");
+  // Spec acceptance: resetAt = now + 3.5 days -> ideal exactly 50%.
+  const long now = 1700000000L;
+  const long reset = now + 302400L;
+  struct Case { double remain; const char* key; };
+  const Case cases[] = {
+    {70.5, "extreme-slow"}, {70, "very-slow"}, {60.5, "very-slow"}, {60, "slow"},
+    {54, "slow"}, {53, "ok"}, {47, "ok"}, {46, "fast"}, {40, "fast"},
+    {39.5, "very-fast"}, {30, "very-fast"}, {29.5, "extreme-fast"},
+  };
+  for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+    PaceResult p = calculatePace(cases[i].remain, reset, now);
+    char name[48];
+    std::snprintf(name, sizeof(name), "accept remain %.1f", cases[i].remain);
+    expectText(paceKey(p.status), cases[i].key, name);
+    std::printf("pace remain=%5.1f ideal=%.1f gap=%+5.1f -> %-12s %-14s [%s]\n",
+                cases[i].remain, p.idealPct, p.gapPct, paceKey(p.status),
+                paceLabel(p.status), paceShort(p.status));
+  }
+  PaceResult rs = calculatePace(50, now, now);
+  expectText(paceKey(rs.status), "reset", "accept resetAt == now RESET");
+  expect(!rs.hasGap && !rs.hasDailyBudget, "reset has no gap or daily budget");
+  std::printf("pace resetAt=now -> %s %s\n", paceKey(rs.status), paceLabel(rs.status));
+  PaceResult nd = calculatePace(-1.0, reset, now);
+  expectText(paceKey(nd.status), "unavailable", "accept remain missing NO DATA");
+  expectText(paceLabel(nd.status), "NO DATA", "no data label");
+  std::printf("pace remain=missing -> %s %s\n", paceKey(nd.status), paceLabel(nd.status));
 
-  PaceResult hi = classifyPace(63.0, days);
-  expect(hi.status == kPaceVerySlow && hi.hasGap && hi.gapPct == 13.0, "gap +13 VERY SLOW");
-  PaceResult lo = classifyPace(36.0, days);
-  expect(lo.status == kPaceVeryFast && lo.gapPct == -14.0, "gap -14 VERY FAST");
+  // Exact boundaries fall toward ON PACE; just past them moves out.
+  const double ideal = 50.0;
+  expect(calculatePace(std::nextafter(ideal + 3, 100.0), reset, now).status == kPaceSlow, "just over +3");
+  expect(calculatePace(std::nextafter(ideal + 20, 100.0), reset, now).status == kPaceExtremeSlow, "just over +20");
+  expect(calculatePace(ideal + 20, reset, now).status == kPaceVerySlow, "+20 is very-slow");
+  expect(calculatePace(ideal - 20, reset, now).status == kPaceVeryFast, "-20 is very-fast");
+  expect(calculatePace(std::nextafter(ideal - 20, 0.0), reset, now).status == kPaceExtremeFast, "just under -20");
 
-  PaceResult clamped = classifyPace(100.0, 14.0);
-  expect(clamped.status == kPaceOn && clamped.idealPct == 100.0 && clamped.gapPct == 0.0,
-         "days>7 ideal clamps to 100");
-  expect(classifyPace(89.0, 14.0).status == kPaceVeryFast, "clamped ideal gap -11 VERY FAST");
-  expect(classifyPace(96.0, 14.0).status == kPaceFast, "clamped ideal gap -4 FAST");
-  expect(classifyPace(97.0, 14.0).status == kPaceOn, "clamped ideal gap -3 ON PACE");
-  expect(classifyPace(90.0, 14.0).status == kPaceFast, "clamped ideal gap -10 FAST");
+  PaceResult mid = calculatePace(50, reset, now);
+  expect(mid.hasDailyBudget && std::fabs(mid.dailyBudgetPct - 50.0 / 3.5) < 1e-9, "daily budget remain/daysLeft");
 
-  expect(classifyPace(90.0, 0.0).status == kPaceReset, "reset due is RESET not VERY SLOW");
-  expect(!classifyPace(90.0, 0.0).hasGap, "reset due has no gap");
-  expect(classifyPace(50.0, -1.0).status == kPaceUnavailable, "negative days unavailable");
-  expect(classifyPace(101.0, days).status == kPaceUnavailable, "remain 101 unavailable");
-  expect(classifyPace(-1.0, days).status == kPaceUnavailable, "remain -1 unavailable");
-  expect(classifyPace(NAN, days).status == kPaceUnavailable, "remain nan unavailable");
-  expectText(paceText(kPaceOn), "ON PACE", "pace text on");
-  expectText(paceText(kPaceVerySlow), "VERY SLOW", "pace text very slow");
-  expectText(paceText(kPaceReset), "RESET", "pace text reset");
-  expectText(paceText(kPaceUnavailable), "--", "pace text unavailable");
+  // Ideal clamps to 100 when reset is more than a window away.
+  PaceResult far = calculatePace(100.0, now + 14L * 86400L, now);
+  expect(far.status == kPaceOn && far.idealPct == 100.0 && far.gapPct == 0.0, "ideal clamped to 100");
+  expect(calculatePace(79.0, now + 14L * 86400L, now).status == kPaceExtremeFast, "clamped ideal gap -21");
+  // > 100 clamps like the web (not unavailable).
+  expect(calculatePace(101.0, reset, now).status == kPaceExtremeSlow, "remain 101 clamps to 100");
+
+  expect(calculatePace(90.0, now - 1, now).status == kPaceReset, "past reset RESET");
+  expect(calculatePace(50.0, 0, now).status == kPaceUnavailable, "reset missing NO DATA");
+  expect(calculatePace(50.0, reset, 0).status == kPaceUnavailable, "no clock NO DATA");
+  expect(calculatePace(NAN, reset, now).status == kPaceUnavailable, "remain nan NO DATA");
+
+  expect(sourcePace(-1.0, 40.0, reset, now).status == kPaceNoWeek, "5h only NO WEEK");
+  expect(sourcePace(-1.0, -1.0, reset, now).status == kPaceUnavailable, "both missing NO DATA");
+  expect(sourcePace(50.0, -1.0, reset, now).status == kPaceOn, "weekly only classifies");
+
+  const PaceStatus all[] = {kPaceExtremeSlow, kPaceVerySlow, kPaceSlow, kPaceOn,
+                            kPaceFast, kPaceVeryFast, kPaceExtremeFast};
+  const char* full[] = {"GO WAY FASTER", "GO MUCH FASTER", "GO FASTER", "ON PACE",
+                        "GO SLOWER", "GO MUCH SLOWER", "GO WAY SLOWER"};
+  const char* shortCodes[] = {"GO FAST+++", "GO FAST++", "GO FAST+", "ON PACE", "GO SLOW-", "GO SLOW--", "GO SLOW---"};
+  for (int i = 0; i < 7; i++) {
+    expectText(paceLabel(all[i]), full[i], "full label");
+    expectText(paceShort(all[i]), shortCodes[i], "short code");
+    expect(paceIsExtreme(all[i]) == (i == 0 || i == 6), "extreme flag");
+  }
 }
 
 static void checkCost() {
